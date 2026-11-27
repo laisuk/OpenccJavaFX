@@ -79,7 +79,8 @@ public final class OpenXmlHelper {
     ) throws IOException, XMLStreamException {
 
         try (ZipFile zip = new ZipFile(docxPath)) {
-            NumberingContext ctx = NumberingContext.load(zip); // Part 3 will implement real parsing
+            XMLInputFactory factory = Utils.secureFactory();
+            NumberingContext ctx = NumberingContext.load(zip, factory);
 
             List<String> parts = new ArrayList<>();
             parts.add("word/document.xml");
@@ -130,34 +131,29 @@ public final class OpenXmlHelper {
                     // Reset counters per part (same as C#)
                     ctx.resetCountersForPart();
 
-                    String text = extractWordprocessingMlText(stream, ctx);
-                    output.append(text);
+                    extractWordprocessingMlText(stream, ctx, factory, output);
 
                     if (!Utils.endsWithNewline(output))
                         output.append('\n');
                 }
             }
 
-            String result = output.toString();
-            if (normalizeNewlines) {
-                result = Utils.normalizeNewlinesToLf(result);
-            }
-            return result;
+            if (normalizeNewlines) Utils.normalizeNewlinesToLf(output);
+            return output.toString();
         }
     }
 
     //===============
 
-    private static String extractWordprocessingMlText(InputStream xmlStream, NumberingContext ctx)
+    private static void extractWordprocessingMlText(InputStream xmlStream, NumberingContext ctx,
+                                                    XMLInputFactory factory, StringBuilder sb)
             throws XMLStreamException {
 
         final String nsW = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
-        StringBuilder sb = new StringBuilder(64 * 1024);
-
-        boolean inTable = false, inRow = false, inCell = false;
-        List<String> currentRowCells = null;
-        StringBuilder currentCell = null;
+        int partStart = sb.length();
+        Deque<Utils.Row> rows = new ArrayDeque<>();
+        int tableDepth = 0;
 
         boolean inParagraph = false;
         boolean paraPrefixEmitted = false;
@@ -166,16 +162,8 @@ public final class OpenXmlHelper {
         Integer paraIlvl = null;
         String paraStyleId = null;
 
-        boolean inFootnote = false;
-        boolean inEndnote = false;
-        boolean skipThisNote = false;
 
-        XMLInputFactory factory = XMLInputFactory.newInstance();
-        // Security: do not resolve external entities / DTDs (similar intent to DtdProcessing.Prohibit)
-        Utils.trySet(factory, "javax.xml.stream.isSupportingExternalEntities", Boolean.FALSE);
-        Utils.trySet(factory, "javax.xml.stream.supportDTD", Boolean.FALSE);
-
-        XMLStreamReader r = factory.createXMLStreamReader(xmlStream, StandardCharsets.UTF_8.name());
+        XMLStreamReader r = factory.createXMLStreamReader(xmlStream);
         try {
             while (r.hasNext()) {
                 int event = r.next();
@@ -187,35 +175,20 @@ public final class OpenXmlHelper {
 
                     String local = r.getLocalName();
 
-                    if ("footnote".equals(local)) {
-                        inFootnote = true;
-                        skipThisNote = shouldSkipNoteElement(r, nsW);
+                    if ("footnote".equals(local) || "endnote".equals(local)) {
+                        if (shouldSkipNoteElement(r, nsW)) Utils.skipElement(r);
                         continue;
                     }
-                    if ("endnote".equals(local)) {
-                        inEndnote = true;
-                        skipThisNote = shouldSkipNoteElement(r, nsW);
-                        continue;
-                    }
-
                     if ("tbl".equals(local)) {
-                        inTable = true;
+                        tableDepth++;
                         continue;
                     }
-
-                    if ("tr".equals(local)) {
-                        if (inTable) {
-                            inRow = true;
-                            currentRowCells = new ArrayList<String>(8);
-                        }
+                    if ("tr".equals(local) && tableDepth > 0) {
+                        rows.push(new Utils.Row(sb.length()));
                         continue;
                     }
-
-                    if ("tc".equals(local)) {
-                        if (inRow) {
-                            inCell = true;
-                            currentCell = new StringBuilder(256);
-                        }
+                    if ("tc".equals(local) && !rows.isEmpty()) {
+                        rows.peek().beginCell(sb);
                         continue;
                     }
 
@@ -258,48 +231,32 @@ public final class OpenXmlHelper {
                     }
 
                     if ("t".equals(local)) {
-                        if (skipThisNote && (inFootnote || inEndnote)) {
-                            // Consume subtree like XmlReader.Skip()
-                            Utils.skipElement(r);
-                            continue;
-                        }
 
                         paraPrefixEmitted = emitPrefixIfNeeded(ctx, inParagraph, paraPrefixEmitted,
                                 paraNumId, paraIlvl, paraStyleId,
-                                inCell, currentCell, sb);
+                                sb);
 
-                        // Read text of <w:t>...</w:t>
-                        String text = r.getElementText();
-                        Utils.currentTarget(inCell, currentCell, sb).append(text);
-
-                        // prefix may have been emitted in emitPrefixIfNeeded; update boolean:
-                        if (inParagraph && !paraPrefixEmitted) {
-                            // emitPrefixIfNeeded() sets it internally by returning a flag; we mimic by re-checking:
-                            // We'll use a small trick: if prefix got appended, we mark it.
-                            // But cleaner: have emitPrefixIfNeeded() return boolean. We'll do that below properly.
-                        }
+                        Utils.appendElementText(r, sb);
                         continue;
                     }
 
                     if ("tab".equals(local)) {
-                        if (skipThisNote && (inFootnote || inEndnote)) continue;
 
                         paraPrefixEmitted = emitPrefixIfNeeded(ctx, inParagraph, paraPrefixEmitted,
                                 paraNumId, paraIlvl, paraStyleId,
-                                inCell, currentCell, sb);
+                                sb);
 
-                        Utils.currentTarget(inCell, currentCell, sb).append('\t');
+                        sb.append('\t');
                         continue;
                     }
 
                     if ("br".equals(local) || "cr".equals(local)) {
-                        if (skipThisNote && (inFootnote || inEndnote)) continue;
 
                         paraPrefixEmitted = emitPrefixIfNeeded(ctx, inParagraph, paraPrefixEmitted,
                                 paraNumId, paraIlvl, paraStyleId,
-                                inCell, currentCell, sb);
+                                sb);
 
-                        Utils.currentTarget(inCell, currentCell, sb).append('\n');
+                        sb.append('\n');
                         continue;
                     }
 
@@ -312,50 +269,19 @@ public final class OpenXmlHelper {
                     String local = r.getLocalName();
 
                     if ("p".equals(local)) {
-                        if (!(skipThisNote && (inFootnote || inEndnote))) {
-                            Utils.currentTarget(inCell, currentCell, sb).append('\n');
-                        }
+                        sb.append('\n');
                         inParagraph = false;
                         paraPrefixEmitted = false; // reset for safety
                         continue;
                     }
 
-                    if ("tc".equals(local)) {
-                        if (inCell && currentRowCells != null && currentCell != null) {
-                            currentRowCells.add(Utils.trimTrailingNewlines(currentCell.toString()));
-                            currentCell = null;
-                            inCell = false;
-                        }
-                        continue;
-                    }
-
-                    if ("tr".equals(local)) {
-                        if (inRow) {
-                            Utils.appendRowAsTsvLine(sb, currentRowCells);
-                            currentRowCells = null;
-                            inRow = false;
-                        }
-                        continue;
-                    }
-
-                    if ("tbl".equals(local)) {
-                        if (inTable) {
-                            if (!Utils.endsWithNewline(sb)) sb.append('\n');
-                            inTable = false;
-                        }
-                        continue;
-                    }
-
-                    if ("footnote".equals(local)) {
-                        inFootnote = false;
-                        skipThisNote = false;
-                        continue;
-                    }
-
-                    if ("endnote".equals(local)) {
-                        inEndnote = false;
-                        skipThisNote = false;
-                        continue;
+                    if ("tc".equals(local) && !rows.isEmpty()) {
+                        rows.peek().endCell(sb);
+                    } else if ("tr".equals(local) && !rows.isEmpty()) {
+                        rows.pop().finish(sb);
+                    } else if ("tbl".equals(local) && tableDepth > 0) {
+                        if (sb.length() > partStart && !Utils.endsWithNewline(sb)) sb.append('\n');
+                        tableDepth--;
                     }
                 }
             }
@@ -366,7 +292,6 @@ public final class OpenXmlHelper {
             }
         }
 
-        return sb.toString();
     }
 
     // ---------------------------- Note skipping ----------------------------
@@ -398,21 +323,19 @@ public final class OpenXmlHelper {
             Integer paraNumId,
             Integer paraIlvl,
             String paraStyleId,
-            boolean inCell,
-            StringBuilder currentCell,
             StringBuilder sb
     ) {
         if (!inParagraph || paraPrefixEmitted) return paraPrefixEmitted;
 
-        openxmlhelper.NumberingContext.ResolvedNum rn = ctx.resolveNum(paraNumId, paraIlvl, paraStyleId);
+        NumberingContext.ResolvedNum rn = ctx.resolveNum(paraNumId, paraIlvl, paraStyleId);
         if (rn.numId != null && rn.ilvl != null) {
             String prefix = ctx.nextPrefix(rn.numId, rn.ilvl);
             if (!prefix.isEmpty()) {
-                Utils.currentTarget(inCell, currentCell, sb).append(prefix);
+                sb.append(prefix);
                 return true;
             }
         }
-        return false;
+        return true; // Resolution attempted once per paragraph.
     }
 
 }

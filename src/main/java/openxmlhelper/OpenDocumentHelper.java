@@ -2,9 +2,8 @@ package openxmlhelper;
 
 import javax.xml.stream.*;
 import java.io.*;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -38,129 +37,77 @@ public final class OpenDocumentHelper {
     }
 
     private static String extractOdfContentXml(InputStream xmlStream) throws XMLStreamException {
-        XMLInputFactory factory = XMLInputFactory.newInstance();
-        // Security hardening
-        Utils.trySet(factory, "javax.xml.stream.isSupportingExternalEntities", Boolean.FALSE);
-        Utils.trySet(factory, "javax.xml.stream.supportDTD", Boolean.FALSE);
-
-        XMLStreamReader r = factory.createXMLStreamReader(xmlStream, StandardCharsets.UTF_8.name());
-
+        XMLStreamReader r = Utils.secureFactory().createXMLStreamReader(xmlStream);
         StringBuilder out = new StringBuilder(64 * 1024);
-
-        boolean inRow = false;
-        boolean inCell = false;
-
-        List<String> currentRowCells = null;
-        StringBuilder currentCell = null;
-
-        boolean inParagraphLike = false; // text:p or text:h (for newline on end)
-
+        Deque<Utils.Row> rows = new ArrayDeque<>();
+        int paragraphs = 0;
         try {
             while (r.hasNext()) {
-                int ev = r.next();
-
-                if (ev == XMLStreamConstants.START_ELEMENT) {
+                int event = r.next();
+                if (event == XMLStreamConstants.START_ELEMENT) {
                     String ns = r.getNamespaceURI();
                     String local = r.getLocalName();
-
-                    // ---- Tables ----
                     if (NS_TABLE.equals(ns)) {
-                        if ("table-row".equals(local)) {
-                            inRow = true;
-                            currentRowCells = new ArrayList<String>(8);
-                            continue;
-                        }
-                        if ("table-cell".equals(local)) {
-                            if (inRow) {
-                                inCell = true;
-                                currentCell = new StringBuilder(256);
+                        switch (local) {
+                            case "table-row" -> {
+                                Utils.Row row = new Utils.Row(out.length());
+                                row.repeat = repeat(r, NS_TABLE, "number-rows-repeated");
+                                rows.push(row);
                             }
-                            continue;
-                        }
-                    }
-
-                    // ---- Text blocks ----
-                    if (NS_TEXT.equals(ns)) {
-                        if ("p".equals(local) || "h".equals(local)) {
-                            inParagraphLike = true;
-                            continue;
-                        }
-
-                        if ("tab".equals(local)) {
-                            Utils.currentTarget(inCell, currentCell, out).append('\t');
-                            continue;
-                        }
-
-                        if ("line-break".equals(local)) {
-                            Utils.currentTarget(inCell, currentCell, out).append('\n');
-                            continue;
-                        }
-
-                        // <text:s text:c="N"/> : repeated spaces
-                        if ("s".equals(local)) {
-                            int count = 1;
-                            String c = Utils.getAttrAny(r, NS_TEXT, "c"); // attribute is usually "text:c"
-                            if (c != null) {
-                                try {
-                                    count = Integer.parseInt(c.trim());
-                                } catch (Exception ignore) {
+                            case "table-cell", "covered-table-cell" -> {
+                                if (!rows.isEmpty()) {
+                                    Utils.Row row = rows.peek();
+                                    row.beginCell(out);
+                                    row.cellRepeat = repeat(r, NS_TABLE, "number-columns-repeated");
                                 }
                             }
-                            if (count < 1) count = 1;
-                            StringBuilder tgt = Utils.currentTarget(inCell, currentCell, out);
-                            for (int i = 0; i < count; i++) tgt.append(' ');
-                            continue;
+                        }
+                    } else if (NS_TEXT.equals(ns)) {
+                        switch (local) {
+                            case "p", "h" -> paragraphs++;
+                            case "tab" -> out.append('\t');
+                            case "line-break" -> out.append('\n');
+                            case "s" -> {
+                                int count = repeat(r, NS_TEXT, "c");
+                                for (int i = 0; i < count; i++) out.append(' ');
+                            }
                         }
                     }
-
-                } else if (ev == XMLStreamConstants.CHARACTERS || ev == XMLStreamConstants.CDATA) {
-                    String txt = r.getText();
-                    if (txt != null && !txt.isEmpty()) {
-                        Utils.currentTarget(inCell, currentCell, out).append(txt);
-                    }
-
-                } else if (ev == XMLStreamConstants.END_ELEMENT) {
+                } else if (event == XMLStreamConstants.CHARACTERS || event == XMLStreamConstants.CDATA
+                        || event == XMLStreamConstants.SPACE) {
+                    if (paragraphs > 0) Utils.appendXmlText(r, out);
+                } else if (event == XMLStreamConstants.END_ELEMENT) {
                     String ns = r.getNamespaceURI();
                     String local = r.getLocalName();
-
-                    // End of paragraph-like blocks => newline
                     if (NS_TEXT.equals(ns) && ("p".equals(local) || "h".equals(local))) {
-                        if (inParagraphLike) {
-                            Utils.currentTarget(inCell, currentCell, out).append('\n');
-                            inParagraphLike = false;
+                        if (paragraphs > 0) {
+                            paragraphs--;
+                            out.append('\n');
                         }
-                        continue;
-                    }
-
-                    // End cell => store trimmed cell text
-                    if (NS_TABLE.equals(ns) && "table-cell".equals(local)) {
-                        if (inCell && currentRowCells != null && currentCell != null) {
-                            currentRowCells.add(Utils.trimTrailingNewlines(currentCell.toString()));
-                            currentCell = null;
-                            inCell = false;
-                        }
-                        continue;
-                    }
-
-                    // End row => join cells with tabs, append newline
-                    if (NS_TABLE.equals(ns) && "table-row".equals(local)) {
-                        if (inRow) {
-                            Utils.appendRowAsTsvLine(out, currentRowCells);
-                            currentRowCells = null;
-                            inRow = false;
+                    } else if (NS_TABLE.equals(ns) && !rows.isEmpty()) {
+                        switch (local) {
+                            case "table-cell", "covered-table-cell" -> rows.peek().endCell(out);
+                            case "table-row" -> rows.pop().finish(out);
                         }
                     }
-
                 }
             }
         } finally {
-            try {
-                r.close();
-            } catch (Exception ignore) {
-            }
+            r.close();
         }
-
         return out.toString();
     }
 
+    /**
+     * Rejects unreasonable repeat counts rather than silently truncating text.
+     */
+    private static int repeat(XMLStreamReader r, String ns, String name) throws XMLStreamException {
+        String value = r.getAttributeValue(ns, name);
+        if (value == null) return 1;
+        Integer count = Utils.tryParseInt(value);
+        if (count == null || count < 1 || count > 1_000_000) {
+            throw new XMLStreamException("Invalid or excessive repeat: " + name, r.getLocation());
+        }
+        return count;
+    }
 }

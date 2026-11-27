@@ -2,10 +2,7 @@ package openxmlhelper;
 
 import javax.xml.stream.*;
 import java.io.*;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -38,7 +35,7 @@ final class NumberingContext {
     private final HashMap<Integer, int[]> counters = new HashMap<Integer, int[]>();
 
     private static final String NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-    private static final Pattern LVL_TEXT_TOKEN = Pattern.compile("%([1-9])");
+    private static final ResolvedNum UNNUMBERED = new ResolvedNum(null, null);
 
     void resetCountersForPart() {
         counters.clear();
@@ -54,7 +51,7 @@ final class NumberingContext {
                 return new ResolvedNum(s.numId, s.ilvl);
             }
         }
-        return new ResolvedNum(null, null);
+        return UNNUMBERED;
     }
 
     String nextPrefix(int numId, int ilvl) {
@@ -85,49 +82,40 @@ final class NumberingContext {
 
         String lvlText = (def.lvlText == null || def.lvlText.isEmpty()) ? "%1." : def.lvlText;
 
-        // Replace %1..%9
-        Matcher m = LVL_TEXT_TOKEN.matcher(lvlText);
-        StringBuffer sb = new StringBuffer(lvlText.length() + 8);
-        while (m.find()) {
-            int k = (m.group(1).charAt(0) - '1'); // 0..8
-            int v = arr[k];
-            if (v <= 0) v = 1;
-            // use referenced level format
-            LevelDef refDef = lvls.get(k);
-            String fmt = (refDef != null) ? refDef.numFmt : "decimal";
-            m.appendReplacement(sb, Matcher.quoteReplacement(formatCounter(v, fmt)));
+        // Substitute the nine possible tokens without a regex or temporary strings.
+        StringBuilder sb = new StringBuilder(lvlText.length() + 8);
+        for (int i = 0; i < lvlText.length(); i++) {
+            char c = lvlText.charAt(i);
+            if (c == '%' && i + 1 < lvlText.length()) {
+                int k = lvlText.charAt(i + 1) - '1';
+                if (k >= 0 && k < 9) {
+                    LevelDef ref = lvls.get(k);
+                    sb.append(formatCounter(Math.max(1, arr[k]), ref == null ? "decimal" : ref.numFmt));
+                    i++;
+                    continue;
+                }
+            }
+            sb.append(c == '\t' || c == '\u00A0' ? ' ' : c);
         }
-        m.appendTail(sb);
-
-        String prefix = sb.toString()
-                .replace("\t", " ")
-                .replace("\u00A0", " "); // nbsp -> normal space
-
-        if (!prefix.isEmpty() && !Character.isWhitespace(prefix.charAt(prefix.length() - 1))) {
-            prefix += " ";
-        }
-        return prefix;
+        if (!sb.isEmpty() && !Character.isWhitespace(sb.charAt(sb.length() - 1))) sb.append(' ');
+        return sb.toString();
     }
 
-    static NumberingContext load(ZipFile zip) throws IOException, XMLStreamException {
+    static NumberingContext load(ZipFile zip, XMLInputFactory factory) throws IOException, XMLStreamException {
         NumberingContext ctx = new NumberingContext();
-        ctx.loadNumbering(zip);
-        ctx.loadStyles(zip);
+        ctx.loadNumbering(zip, factory);
+        ctx.loadStyles(zip, factory);
         return ctx;
     }
 
     // ------------------------------ numbering.xml ------------------------------
 
-    private void loadNumbering(ZipFile zip) throws IOException, XMLStreamException {
+    private void loadNumbering(ZipFile zip, XMLInputFactory factory) throws IOException, XMLStreamException {
         ZipEntry entry = zip.getEntry("word/numbering.xml");
         if (entry == null) return;
 
         try (InputStream stream = zip.getInputStream(entry)) {
-            XMLInputFactory factory = XMLInputFactory.newInstance();
-            Utils.trySet(factory, "javax.xml.stream.isSupportingExternalEntities", Boolean.FALSE);
-            Utils.trySet(factory, "javax.xml.stream.supportDTD", Boolean.FALSE);
-
-            XMLStreamReader r = factory.createXMLStreamReader(stream, StandardCharsets.UTF_8.name());
+            XMLStreamReader r = factory.createXMLStreamReader(stream);
 
             Integer currentAbstractId = null;
             Integer currentLevel = null;
@@ -243,16 +231,12 @@ final class NumberingContext {
 
     // ------------------------------- styles.xml -------------------------------
 
-    private void loadStyles(ZipFile zip) throws IOException, XMLStreamException {
+    private void loadStyles(ZipFile zip, XMLInputFactory factory) throws IOException, XMLStreamException {
         ZipEntry entry = zip.getEntry("word/styles.xml");
         if (entry == null) return;
 
         try (InputStream stream = zip.getInputStream(entry)) {
-            XMLInputFactory factory = XMLInputFactory.newInstance();
-            Utils.trySet(factory, "javax.xml.stream.isSupportingExternalEntities", Boolean.FALSE);
-            Utils.trySet(factory, "javax.xml.stream.supportDTD", Boolean.FALSE);
-
-            XMLStreamReader r = factory.createXMLStreamReader(stream, StandardCharsets.UTF_8.name());
+            XMLStreamReader r = factory.createXMLStreamReader(stream);
 
             String currentStyleId = null;
             Integer styleNumId = null;
@@ -334,7 +318,7 @@ final class NumberingContext {
             case "upperLetter":
                 return toLetters(v, true);
             case "lowerRoman":
-                return toRoman(v).toLowerCase();
+                return toRoman(v).toLowerCase(Locale.ROOT);
             case "upperRoman":
                 return toRoman(v);
             case "decimalZero":
@@ -353,7 +337,7 @@ final class NumberingContext {
             v /= 26;
         }
         String s = sb.toString();
-        return upper ? s.toUpperCase() : s;
+        return upper ? s.toUpperCase(Locale.ROOT) : s;
     }
 
     private static String toRoman(int v) {
@@ -406,7 +390,7 @@ final class NumberingContext {
             return "•";
         }
 
-        if (font.toLowerCase().startsWith("wingdings")) {
+        if (font.toLowerCase(Locale.ROOT).startsWith("wingdings")) {
             switch (ch) {
                 case '':
                     return "✓";

@@ -16,6 +16,112 @@ public final class Utils {
     private Utils() {
     }
 
+    /**
+     * Creates a fail-closed, per-extraction XML factory.
+     */
+    static XMLInputFactory secureFactory() {
+        XMLInputFactory f = XMLInputFactory.newDefaultFactory();
+        f.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        f.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        f.setXMLResolver((publicId, systemId, base, namespace) -> {
+            throw new XMLStreamException("External XML resolution prohibited");
+        });
+        return f;
+    }
+
+    /**
+     * Appends the current parser text without allocating a String.
+     */
+    static void appendXmlText(XMLStreamReader r, StringBuilder out) {
+        out.append(r.getTextCharacters(), r.getTextStart(), r.getTextLength());
+    }
+
+    /**
+     * Reads a text-only element, leaving the reader at its closing tag.
+     */
+    static void appendElementText(XMLStreamReader r, StringBuilder out) throws XMLStreamException {
+        while (r.hasNext()) {
+            switch (r.next()) {
+                case XMLStreamConstants.CHARACTERS, XMLStreamConstants.CDATA,
+                     XMLStreamConstants.SPACE -> appendXmlText(r, out);
+                case XMLStreamConstants.ENTITY_REFERENCE -> out.append(r.getText());
+                case XMLStreamConstants.END_ELEMENT -> {
+                    return;
+                }
+                case XMLStreamConstants.COMMENT, XMLStreamConstants.PROCESSING_INSTRUCTION -> {
+                }
+                default -> throw new XMLStreamException("Expected text-only element", r.getLocation());
+            }
+        }
+        throw new XMLStreamException("Unclosed text element", r.getLocation());
+    }
+
+    static void trimTrailingNewlines(StringBuilder out, int start) {
+        while (out.length() > start && endsWithNewline(out)) out.setLength(out.length() - 1);
+    }
+
+    /**
+     * In-place LF normalization, preserving CRLF as a single newline.
+     */
+    static void normalizeNewlinesToLf(StringBuilder out) {
+        int read = out.indexOf("\r");
+        if (read < 0) return;
+        int write = read;
+        while (read < out.length()) {
+            char c = out.charAt(read++);
+            if (c == '\r') {
+                if (read < out.length() && out.charAt(read) == '\n') read++;
+                c = '\n';
+            }
+            out.setCharAt(write++, c);
+        }
+        out.setLength(write);
+    }
+
+    /**
+     * Row state uses offsets rather than temporary cell strings.
+     */
+    static final class Row {
+        final int start;
+        int cellStart = -1;
+        int cells;
+        int repeat = 1;
+        int cellRepeat = 1;
+
+        Row(int start) {
+            this.start = start;
+        }
+
+        void beginCell(StringBuilder out) {
+            if (cells++ > 0) out.append('\t');
+            cellStart = out.length();
+        }
+
+        void endCell(StringBuilder out) throws XMLStreamException {
+            if (cellStart < 0) return;
+            trimTrailingNewlines(out, cellStart);
+            int end = out.length();
+            checkExpansion(out, (long) (cellRepeat - 1) * (end - cellStart + 1L));
+            for (int i = 1; i < cellRepeat; i++) {
+                out.append('\t');
+                out.append(out, cellStart, end);
+            }
+            cellStart = -1;
+        }
+
+        private static void checkExpansion(StringBuilder out, long extra) throws XMLStreamException {
+            if (extra > 0 && out.length() + extra > 64L * 1024 * 1024)
+                throw new XMLStreamException("Repeated table content exceeds expansion limit");
+        }
+
+        void finish(StringBuilder out) throws XMLStreamException {
+            out.append('\n');
+            int end = out.length();
+            checkExpansion(out, (long) (repeat - 1) * (end - start));
+            for (int i = 1; i < repeat; i++) out.append(out, start, end);
+        }
+    }
+
     static boolean endsWithNewline(StringBuilder sb) {
         if (sb.length() == 0)
             return true;
