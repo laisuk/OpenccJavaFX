@@ -68,7 +68,7 @@ public class OpenccJavaFxController {
             "GB18030",
             "Big5",
             "Big5-HKSCS",
-            "Shift_JIS",
+            "windows-31j",
             "UTF-16LE",
             "UTF-16BE"
     );
@@ -535,7 +535,7 @@ public class OpenccJavaFxController {
             }
 
             RadioMenuItem item = new RadioMenuItem(
-                    charsetName.equals("Shift_JIS") ? "Shift-JIS" : charsetName
+                    charsetName.equals("windows-31j") ? "Shift-JIS" : charsetName
             );
             item.setToggleGroup(group);
             item.setSelected(charset.equals(currentTextCharset));
@@ -1282,7 +1282,7 @@ public class OpenccJavaFxController {
             case UTF16_BE, UTF16_BE_BOM -> StandardCharsets.UTF_16BE;
             case BIG5 -> Charset.forName("Big5");
             case GB18030 -> Charset.forName("GB18030");
-            case SHIFT_JIS -> Charset.forName("Shift_JIS");
+            case SHIFT_JIS -> Charset.forName("windows-31j");
             default ->
                 // Preserve the previous behavior when detection is inconclusive.
                     StandardCharsets.UTF_8;

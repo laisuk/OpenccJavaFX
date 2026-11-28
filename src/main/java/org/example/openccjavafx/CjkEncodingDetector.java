@@ -37,6 +37,10 @@ package org.example.openccjavafx;
  * ***** END LICENSE BLOCK *****
  */
 
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
 import java.util.Objects;
 
 /**
@@ -409,7 +413,7 @@ public final class CjkEncodingDetector {
         int sampleCount = Math.min(count, MAX_HEURISTIC_SAMPLE_SIZE);
         float big5 = probeBig5(data, offset, sampleCount);
         float gb18030 = probeGb18030(data, offset, sampleCount);
-        float shiftJis = probeShiftJis(data, offset, sampleCount);
+        float shiftJis = probeShiftJis(data, offset, sampleCount, sampleCount < count);
 
         EncodingKind winner = EncodingKind.BIG5;
         float best = big5;
@@ -439,8 +443,8 @@ public final class CjkEncodingDetector {
         DistributionAnalysis distribution = new DistributionAnalysis(
                 BIG5_FREQUENT_BITS, 5376, 0.75F, BIG5_ORDER_GETTER);
 
-        feedProber(data, offset, count, stateMachine, distribution);
-        return distribution.getConfidence();
+        return feedProber(data, offset, count, stateMachine, distribution)
+                ? distribution.getConfidence() : 0.01F;
     }
 
     private static float probeGb18030(byte[] data, int offset, int count) {
@@ -450,8 +454,8 @@ public final class CjkEncodingDetector {
         DistributionAnalysis distribution = new DistributionAnalysis(
                 GB2312_FREQUENT_BITS, 3760, 0.90F, GB2312_ORDER_GETTER);
 
-        feedProber(data, offset, count, stateMachine, distribution);
-        return distribution.getConfidence();
+        return feedProber(data, offset, count, stateMachine, distribution)
+                ? distribution.getConfidence() : 0.01F;
     }
 
     /**
@@ -459,15 +463,36 @@ public final class CjkEncodingDetector {
      * and adjacent hiragana-pair context. The context signal is important for
      * Japanese prose that cannot be distinguished by byte validity alone.
      */
-    private static float probeShiftJis(byte[] data, int offset, int count) {
+    private static float probeShiftJis(byte[] data, int offset, int count, boolean sampleClipped) {
         CodingStateMachine machine = new CodingStateMachine(
                 SHIFT_JIS_CLASS_TABLE, 6, SHIFT_JIS_STATE_TABLE, SHIFT_JIS_CHAR_LEN_TABLE);
         DistributionAnalysis distribution = new DistributionAnalysis(
                 JIS_FREQUENT_BITS, 4368, 3.0F, CjkEncodingDetector::getShiftJisOrder);
         JapaneseContextAnalysis context = new JapaneseContextAnalysis();
         int end = offset + count;
+        int state = STATE_START;
         for (int i = offset; i < end; i++) {
-            int state = machine.nextState(data[i]);
+            int value = unsigned(data[i]);
+            if (state == STATE_START && isCp932ExtensionLead(value)) {
+                if (i + 1 == end) {
+                    // The 128 KiB sample can end between a lead and its trail.
+                    if (!sampleClipped) {
+                        return 0.01F;
+                    }
+                    break;
+                }
+                if (!Windows932Extensions.ASSIGNED[value][unsigned(data[i + 1])]) {
+                    return 0.01F;
+                }
+                context.handleNonHiragana();
+                i++;
+                continue;
+            }
+
+            state = machine.nextState(data[i]);
+            if (state == STATE_ERROR) {
+                return 0.01F;
+            }
             if (state == STATE_ITS_ME) {
                 break;
             }
@@ -485,10 +510,48 @@ public final class CjkEncodingDetector {
                 context.handleNonHiragana();
             }
         }
+        if (state != STATE_START && state != STATE_ITS_ME && !sampleClipped) {
+            return 0.01F;
+        }
         return Math.max(context.getConfidence(), distribution.getConfidence());
     }
 
-    private static void feedProber(
+    private static boolean isCp932ExtensionLead(int value) {
+        return value == 0x87 || value == 0xED || value == 0xEE || (value >= 0xF0 && value <= 0xFC);
+    }
+
+    private static final class Windows932Extensions {
+        private static final boolean[][] ASSIGNED = buildAssignedPairs();
+
+        private static boolean[][] buildAssignedPairs() {
+            // A reporting decoder recognizes NEC aliases directly in windows-31j.
+            CharsetDecoder decoder = Charset.forName("windows-31j").newDecoder();
+            ByteBuffer pair = ByteBuffer.allocate(2);
+            CharBuffer decoded = CharBuffer.allocate(2);
+            boolean[][] assigned = new boolean[256][];
+            for (int lead = 0x87; lead <= 0xFC; lead++) {
+                if (!isCp932ExtensionLead(lead)) {
+                    continue;
+                }
+                boolean[] trails = assigned[lead] = new boolean[256];
+                for (int trail = 0x40; trail <= 0xFC; trail++) {
+                    if (trail == 0x7F) {
+                        continue;
+                    }
+                    pair.clear();
+                    pair.put((byte) lead).put((byte) trail).flip();
+                    decoded.clear();
+                    decoder.reset();
+                    trails[trail] = decoder.decode(pair, decoded, true).isUnderflow()
+                            && decoder.flush(decoded).isUnderflow()
+                            && !pair.hasRemaining() && decoded.position() == 1;
+                }
+            }
+            return assigned;
+        }
+    }
+
+    private static boolean feedProber(
             byte[] data,
             int offset,
             int count,
@@ -499,6 +562,9 @@ public final class CjkEncodingDetector {
         for (int i = offset; i < end; i++) {
             int state = stateMachine.nextState(data[i]);
 
+            if (state == STATE_ERROR) {
+                return false;
+            }
             if (state == STATE_ITS_ME) {
                 break;
             }
@@ -515,6 +581,7 @@ public final class CjkEncodingDetector {
                 distribution.handleOneChar(data[i - 1], data[i]);
             }
         }
+        return true;
     }
 
     private interface OrderGetter {

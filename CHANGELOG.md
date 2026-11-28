@@ -86,6 +86,9 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 ### Fixed
 
+- Fixed Shift-JIS detection and automatic and manual text decoding for assigned Windows code page 932 extensions.
+- Discarded CJK candidate confidence when a byte state machine rejects the sampled input.
+
 - Fixed `Manual Config` label update dynamically when UI language selection changed.
 - Fixed total chars status per UI language.
 
