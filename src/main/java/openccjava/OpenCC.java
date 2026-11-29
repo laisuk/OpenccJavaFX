@@ -187,7 +187,7 @@ public class OpenCC {
                 }
                 try (InputStream in = DictionaryMaxlength.class.getResourceAsStream(
                         "/dicts/dictionary_maxlength.json")) {
-                    if (in != null) return DictionaryMaxlength.fromJsonNoDeps(in);
+                    if (in != null) return DictionaryMaxlength.fromBundledJsonNoDeps(in);
                     return DictionaryMaxlength.fromDicts();
                 }
             } catch (Exception e) {

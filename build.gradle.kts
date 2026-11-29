@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+import java.io.DataOutputStream
 import org.gradle.internal.os.OperatingSystem
 
 plugins {
@@ -9,7 +11,7 @@ plugins {
 }
 
 group = "org.example"
-version = "1.3.0"
+version = "1.3.1"
 
 tasks.wrapper {
     // Either download the binary-only version of Gradle (BIN) or
@@ -80,6 +82,54 @@ sourceSets {
     test {
         java.srcDirs("tests")
     }
+}
+
+val bundledDictionary = layout.projectDirectory.file(
+    "src/main/resources/dicts/dictionary_maxlength.json"
+)
+
+// Generate advisory entry counts for pre-sizing bundled dictionary maps.
+// The sidecar is regenerated whenever the dictionary snapshot changes,
+// without modifying the existing JSON schema.
+val generateBundledDictionaryCounts by tasks.registering {
+    group = "build"
+    description = "Generates binary entry-count metadata for bundled dictionary map pre-sizing."
+
+    val counts = layout.buildDirectory.file(
+        "generated/dictionary-counts/dictionary_maxlength.counts"
+    )
+
+    inputs.file(bundledDictionary)
+    outputs.file(counts)
+
+    doLast {
+        val snapshot = bundledDictionary.asFile
+        val slots = JsonSlurper().parse(snapshot, "UTF-8") as Map<*, *>
+
+        val entryCounts = slots.entries.associate { (name, metadata) ->
+            name as String to ((metadata as List<*>)[0] as Map<*, *>).size
+        }.toSortedMap()
+
+        val output = counts.get().asFile
+        output.parentFile.mkdirs()
+
+        DataOutputStream(output.outputStream().buffered()).use {
+            // Binary format: JSON byte length, slot count,
+            // followed by sorted slot names and distinct entry counts.
+            it.writeInt(snapshot.length().toInt())
+            it.writeShort(entryCounts.size)
+
+            for ((name, count) in entryCounts) {
+                it.writeUTF(name)
+                it.writeInt(count)
+            }
+        }
+    }
+}
+
+// Include generated capacity metadata alongside the bundled dictionary.
+tasks.processResources {
+    from(generateBundledDictionaryCounts) { into("dicts") }
 }
 
 tasks.withType<Jar> {

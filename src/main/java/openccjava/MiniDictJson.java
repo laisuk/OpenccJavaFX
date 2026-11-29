@@ -38,9 +38,12 @@ import java.util.*;
  *       arbitrary nested arrays/objects outside the specified shape.</li>
  * </ul>
  *
- * <p><strong>Error handling</strong>:
- * the parser throws {@link IllegalArgumentException} on malformed input with a short context window
- * around the error location.</p>
+ * <p>Input is consumed through a fixed-size character window. Only string tokens
+ * that cross a window boundary or contain escapes need scratch space, which is
+ * reused and grows with the largest such token.</p>
+ *
+ * <p>Malformed input throws {@link IllegalArgumentException} with an absolute
+ * UTF-16 offset and context available in the current window.</p>
  *
  * <p><strong>Thread-safety</strong>:
  * instances are not shared; all state is confined to a single parse call.</p>
@@ -49,23 +52,25 @@ import java.util.*;
  * <em>without</em> bringing Jackson as a dependency.</p>
  */
 final class MiniDictJson {
-    /**
-     * Entire JSON buffer under parse.
-     */
-    private final String s;
-    /**
-     * Cursor into {@link #s}.
-     */
-    private int i = 0;
+    private static final int BUFFER_SIZE = 8192;
+    // Limit each advisory count to a 131,072-bucket initial table at load factor 0.75.
+    private static final int MAX_HINT_ENTRIES = 98304;
+    private final Reader reader;
+    private final Map<String, Integer> capacities;
+    private final char[] buffer = new char[BUFFER_SIZE];
+    private char[] scratch;
+    private int scratchLength;
+    private long offset;
+    private int cursor;
+    private int limit;
+    private boolean exhausted;
 
     /**
-     * Creates a new parser over the given JSON buffer.
-     * <p>Private: use one of the {@code parseToMap(...)} factory methods instead.</p>
-     *
-     * @param s complete JSON document to parse
+     * Creates a parser over a reader owned by the calling factory.
      */
-    private MiniDictJson(String s) {
-        this.s = s;
+    private MiniDictJson(Reader reader, Map<String, Integer> capacities) {
+        this.reader = reader;
+        this.capacities = capacities;
     }
 
     /**
@@ -77,17 +82,15 @@ final class MiniDictJson {
      * @throws IllegalArgumentException if the JSON is malformed or violates the expected schema
      */
     static Map<String, DictionaryMaxlength.DictEntry> parseToMap(Path path) throws IOException {
-        String jsonString = new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
-        return parseToMap(jsonString);
+        return parseToMap(Files.newInputStream(path));
     }
 
     /**
      * Parses a JSON snapshot from an {@link InputStream}.
      *
-     * <p>The stream is read as UTF-8 and fully buffered into memory before parsing.
-     * The character buffer grows from a modest initial capacity rather than reserving
-     * space for a large snapshot. Closing the reader closes the supplied stream,
-     * including when reading or parsing fails.</p>
+     * <p>UTF-8 is decoded as the parser consumes the input. The parser copies each
+     * completed string out of the input window or scratch array. Closing the reader
+     * closes the supplied stream, including when reading or parsing fails.</p>
      *
      * @param in input stream containing UTF-8 JSON
      * @return a map from top-level key to {@link DictionaryMaxlength.DictEntry}
@@ -96,11 +99,41 @@ final class MiniDictJson {
      */
     static Map<String, DictionaryMaxlength.DictEntry> parseToMap(InputStream in) throws IOException {
         try (Reader r = new InputStreamReader(in, StandardCharsets.UTF_8)) {
-            StringBuilder b = new StringBuilder(8192);
-            char[] buf = new char[8192];
-            int n;
-            while ((n = r.read(buf)) != -1) b.append(buf, 0, n);
-            return parseToMap(b.toString());
+            return new MiniDictJson(r, null).parse();
+        }
+    }
+
+    /**
+     * Parses the built-in classpath snapshot with optional build-time entry counts.
+     * All caller-supplied snapshots use the ordinary parse overloads.
+     */
+    static Map<String, DictionaryMaxlength.DictEntry> parseBundled(InputStream in) throws IOException {
+        try (Reader r = new InputStreamReader(in, StandardCharsets.UTF_8)) {
+            return new MiniDictJson(r, bundledCapacities(in)).parse();
+        }
+    }
+
+    /** Uses advisory metadata when present and consistent with the available size. */
+    private static Map<String, Integer> bundledCapacities(InputStream dictionary) {
+        try (InputStream metadata = MiniDictJson.class.getResourceAsStream("/dicts/dictionary_maxlength.counts")) {
+            if (metadata == null) return null;
+            DataInputStream counts = new DataInputStream(metadata);
+            int expected = counts.readInt();
+            int available = dictionary.available();
+            // Some embedded readers (including Wasm GC) do not report a resource length.
+            if (expected <= 0 || (available != 0 && available != expected)) return null;
+            int slots = counts.readUnsignedShort();
+            if (slots > 256) return null;
+            Map<String, Integer> result = new HashMap<>();
+            for (int i = 0; i < slots; i++) {
+                String name = counts.readUTF();
+                int count = Math.min(counts.readInt(), MAX_HINT_ENTRIES);
+                // Convert an expected distinct-entry count for the default load factor of 0.75.
+                if (count > 0) result.put(name, (count * 4 + 2) / 3);
+            }
+            return result;
+        } catch (IOException ex) {
+            return null;
         }
     }
 
@@ -116,44 +149,43 @@ final class MiniDictJson {
      * @throws IllegalArgumentException if the JSON is malformed or violates the expected schema
      */
     static Map<String, DictionaryMaxlength.DictEntry> parseToMap(String json) {
-        MiniDictJson p = new MiniDictJson(json);
-        p.skipWs();
-        p.expect('{');
+        try (Reader r = new StringReader(json)) {
+            return new MiniDictJson(r, null).parse();
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    /**
+     * Parses the top-level object and checks that only whitespace follows it.
+     */
+    private Map<String, DictionaryMaxlength.DictEntry> parse() throws IOException {
+        skipWs();
+        expect('{');
 
         Map<String, DictionaryMaxlength.DictEntry> out = new LinkedHashMap<>();
 
-        p.skipWs();
-        if (p.peek('}')) {
-            p.i++;
-            p.skipWs();
-            p.ensureEof();
-            return out;
-        }
-
-        while (true) {
-            p.skipWs();
-            String key = p.readString();
-            p.skipWs();
-            p.expect(':');
-            p.skipWs();
-
-            // Expect: [ { ... }, int ] or [ { ... }, int, int ]
-            DictionaryMaxlength.DictEntry entry = p.readDictEntryArray();
-            out.put(key, entry);
-
-            p.skipWs();
-            if (p.peek(',')) {
-                p.i++;
-                continue;
+        skipWs();
+        if (!peek('}')) {
+            while (true) {
+                skipWs();
+                String key = readString();
+                skipWs();
+                expect(':');
+                skipWs();
+                out.put(key, readDictEntryArray(key));
+                skipWs();
+                if (peek(',')) {
+                    cursor++;
+                    continue;
+                }
+                if (peek('}')) break;
+                throw err("Expected ',' or '}' after top-level entry");
             }
-            if (p.peek('}')) {
-                p.i++;
-                break;
-            }
-            throw p.err("Expected ',' or '}' after top-level entry");
         }
-        p.skipWs();
-        p.ensureEof();
+        cursor++;
+        skipWs();
+        if (hasChar()) throw err("Trailing data");
         return out;
     }
 
@@ -163,14 +195,16 @@ final class MiniDictJson {
      * Reads an array of the form {@code [ {string->string}, maxLength ]} or
      * {@code [ {string->string}, maxLength, minLength ]}.
      *
+     * @param slot the top-level dictionary name
      * @return a {@link DictionaryMaxlength.DictEntry} constructed from the array contents
+     * @throws IOException              if reading from the input fails
      * @throws IllegalArgumentException if the array does not match the expected shape
      */
-    private DictionaryMaxlength.DictEntry readDictEntryArray() {
+    private DictionaryMaxlength.DictEntry readDictEntryArray(String slot) throws IOException {
         expect('[');
         skipWs();
 
-        Map<String, String> map = readStringMap();
+        Map<String, String> map = readStringMap(slot);
         skipWs();
         expect(',');
         skipWs();
@@ -200,17 +234,20 @@ final class MiniDictJson {
      * Reads a JSON object of the form {@code { "k":"v", ... }} where both keys
      * and values are strings. Supports standard string escapes and Unicode escapes.
      *
+     * @param slot the top-level dictionary name
      * @return a {@code Map<String,String>} with insertion order preserved
+     * @throws IOException              if reading from the input fails
      * @throws IllegalArgumentException if the object is malformed
      */
-    private Map<String, String> readStringMap() {
+    private Map<String, String> readStringMap(String slot) throws IOException {
         expect('{');
         skipWs();
-        Map<String, String> m = new LinkedHashMap<>();
         if (peek('}')) {
-            i++;
-            return m;
+            cursor++;
+            return new LinkedHashMap<>();
         }
+        int capacity = capacities == null ? 0 : capacities.getOrDefault(slot, 0);
+        Map<String, String> m = capacity == 0 ? new LinkedHashMap<>() : new LinkedHashMap<>(capacity);
 
         while (true) {
             String k = readString();
@@ -222,12 +259,12 @@ final class MiniDictJson {
 
             skipWs();
             if (peek(',')) {
-                i++;
+                cursor++;
                 skipWs();
                 continue;
             }
             if (peek('}')) {
-                i++;
+                cursor++;
                 break;
             }
             throw err("Expected ',' or '}' in object");
@@ -235,186 +272,199 @@ final class MiniDictJson {
         return m;
     }
 
-    /**
-     * Reads a string at the cursor and advances past its closing quote.
-     *
-     * <p>Unescaped tokens use a source substring. A builder is allocated only at
-     * the first escape and receives the complete preceding prefix. Supports JSON
-     * quotation mark, backslash, slash, backspace, form feed, newline, carriage
-     * return, tab, and four-digit Unicode escapes. Literal and escaped UTF-16
-     * code units are preserved, including surrogate pairs, without validating
-     * pairing or normalizing Unicode.</p>
-     *
-     * @return the decoded Java {@link String}
-     * @throws IllegalArgumentException if the string is unterminated, contains bad escapes,
-     *                                  or contains an unescaped U+0000 through U+001F
-     */
-    private String readString() {
-        expect('"');
-        int start = i;
-        StringBuilder b = null;
-        while (true) {
-            if (eof()) throw err("Unterminated string");
-            char c = s.charAt(i++);
-            if (c == '"') {
-                return b == null ? s.substring(start, i - 1) : b.toString();
-            }
-            if (c < 0x20) throw err("Unescaped control character");
-            if (c == '\\') {
-                if (b == null) {
-                    b = new StringBuilder();
-                    b.append(s, start, i - 1);
-                }
-                if (eof()) throw err("Bad escape");
-                char e = s.charAt(i++);
-                switch (e) {
-                    case '"':
-                    case '\\':
-                    case '/':
-                        b.append(e);
-                        break;
-                    case 'b':
-                        b.append('\b');
-                        break;
-                    case 'f':
-                        b.append('\f');
-                        break;
-                    case 'n':
-                        b.append('\n');
-                        break;
-                    case 'r':
-                        b.append('\r');
-                        break;
-                    case 't':
-                        b.append('\t');
-                        break;
-                    case 'u':
-                        if (i + 4 > s.length()) {
-                            throw err("Incomplete \\uXXXX escape");
-                        }
-                        int code = hex4(s.charAt(i), s.charAt(i + 1), s.charAt(i + 2), s.charAt(i + 3));
-                        i += 4;
-                        b.append((char) code);
-                        break;
-                    default:
-                        throw err("Bad escape: \\" + e);
-                }
 
-            } else if (b != null) {
-                b.append(c);
+    /**
+     * Reads a string and advances past its closing quote. An unescaped token
+     * ending in the current window is copied directly into the result string.
+     * Otherwise, contiguous runs and decoded escapes go into reusable scratch
+     * storage. Literal and escaped UTF-16 code units are preserved without
+     * validating surrogate pairing or normalizing Unicode.
+     *
+     * @return the decoded token, independent of the input and scratch arrays
+     * @throws IOException              if reading from the input fails
+     * @throws IllegalArgumentException if the string is malformed
+     */
+    private String readString() throws IOException {
+        expect('"');
+        scratchLength = 0;
+        while (hasChar()) {
+            int start = cursor;
+            while (cursor < limit) {
+                char c = buffer[cursor++];
+                if (c == '"') {
+                    int length = cursor - start - 1;
+                    if (scratchLength == 0) return new String(buffer, start, length);
+                    appendRun(start, length);
+                    return new String(scratch, 0, scratchLength);
+                }
+                if (c < 0x20) throw err("Unescaped control character");
+                if (c == '\\') {
+                    appendRun(start, cursor - start - 1);
+                    char decoded = readEscape();
+                    ensureScratch(1);
+                    scratch[scratchLength++] = decoded;
+                    start = cursor;
+                }
             }
+            appendRun(start, cursor - start);
+        }
+        throw err("Unterminated string");
+    }
+
+    /**
+     * Decodes the escape following an already consumed backslash.
+     */
+    private char readEscape() throws IOException {
+        if (!hasChar()) throw err("Bad escape");
+        char escape = buffer[cursor++];
+        switch (escape) {
+            case '"':
+            case '\\':
+            case '/':
+                return escape;
+            case 'b':
+                return '\b';
+            case 'f':
+                return '\f';
+            case 'n':
+                return '\n';
+            case 'r':
+                return '\r';
+            case 't':
+                return '\t';
+            case 'u':
+                char a = readHexChar();
+                char b = readHexChar();
+                char c = readHexChar();
+                char d = readHexChar();
+                return (char) ((hex(a) << 12) | (hex(b) << 8) | (hex(c) << 4) | hex(d));
+            default:
+                throw err("Bad escape: \\" + escape);
         }
     }
 
     /**
-     * Reads a non-negative ASCII integer without allocating a temporary string.
-     *
-     * <p>The cursor advances over digits and stops at the first non-digit; the
-     * enclosing schema reader validates the following delimiter. Leading zeros
-     * remain accepted for snapshot compatibility. Overflow is checked before each
-     * multiplication and addition, without exception-based numeric conversion.</p>
+     * Reads one code unit of a Unicode escape, refilling the window if needed.
+     */
+    private char readHexChar() throws IOException {
+        if (!hasChar()) throw err("Incomplete \\uXXXX escape");
+        return buffer[cursor++];
+    }
+
+    /**
+     * Saves a contiguous character run before the input window is reused.
+     */
+    private void appendRun(int start, int length) {
+        if (length == 0) return;
+        ensureScratch(length);
+        System.arraycopy(buffer, start, scratch, scratchLength, length);
+        scratchLength += length;
+    }
+
+    /**
+     * Reserves room for the current token while reusing storage across tokens.
+     */
+    private void ensureScratch(int additional) {
+        int required = scratchLength + additional;
+        if (scratch == null) {
+            scratch = new char[Math.max(64, required)];
+        } else if (required > scratch.length) {
+            int growth = scratch.length + (scratch.length >>> 1);
+            scratch = Arrays.copyOf(scratch, Math.max(required, growth));
+        }
+    }
+
+    /**
+     * Reads an unsigned decimal integer in the Java int range. Leading zeros
+     * are accepted for snapshot compatibility. Checks overflow before each
+     * multiplication and addition and leaves the delimiter to the caller.
      *
      * @return the parsed value, from zero through {@link Integer#MAX_VALUE}
-     * @throws IllegalArgumentException if no ASCII digit is present or the value overflows
+     * @throws IOException              if reading from the input fails
+     * @throws IllegalArgumentException if there are no ASCII digits or the value overflows
      */
-    private int readInt() {
-        if (!has() || s.charAt(i) < '0' || s.charAt(i) > '9') throw err("Expected integer");
+    private int readInt() throws IOException {
+        if (!hasChar() || buffer[cursor] < '0' || buffer[cursor] > '9') throw err("Expected integer");
         int value = 0;
-        while (has()) {
-            char c = s.charAt(i);
+        while (hasChar()) {
+            char c = buffer[cursor];
             if (c < '0' || c > '9') break;
             int digit = c - '0';
             if (value > (Integer.MAX_VALUE - digit) / 10) throw err("Integer overflow");
             value = value * 10 + digit;
-            i++;
+            cursor++;
         }
         return value;
     }
 
-    // ---- Utils --------------------------------------------------------------
-
     /**
-     * Skips ASCII whitespace characters: space, tab, CR, LF.
+     * Consumes JSON whitespace, including runs spanning multiple windows.
      */
-    private void skipWs() {
-        while (has()) {
-            char c = s.charAt(i);
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                i++;
-                continue;
+    private void skipWs() throws IOException {
+        while (hasChar()) {
+            while (cursor < limit) {
+                char c = buffer[cursor];
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return;
+                cursor++;
             }
-            break;
         }
     }
 
     /**
-     * Consumes the expected character or throws.
-     *
-     * @param c the expected character
-     * @throws IllegalArgumentException if the next character does not match
+     * Consumes the expected character or reports a syntax error.
      */
-    private void expect(char c) {
-        if (!has() || s.charAt(i) != c) throw err("Expected '" + c + "'");
-        i++;
+    private void expect(char c) throws IOException {
+        if (!peek(c)) throw err("Expected '" + c + "'");
+        cursor++;
     }
 
     /**
-     * @return whether the next character equals {@code c} (does not consume)
+     * Checks the current character without consuming it.
      */
-    private boolean peek(char c) {
-        return has() && s.charAt(i) == c;
+    private boolean peek(char c) throws IOException {
+        return hasChar() && buffer[cursor] == c;
     }
 
     /**
-     * @return {@code true} if {@link #i} is within {@link #s}
+     * Ensures the cursor is on a valid character, or reports end of input.
      */
-    private boolean has() {
-        return i < s.length();
+    private boolean hasChar() throws IOException {
+        return cursor < limit || refill();
     }
 
     /**
-     * @return {@code true} if the parser has reached the end of the buffer
+     * Refills the exhausted window and advances its absolute start offset.
      */
-    private boolean eof() {
-        return i >= s.length();
+    private boolean refill() throws IOException {
+        if (exhausted) return false;
+        int count = reader.read(buffer);
+        if (count < 0) {
+            exhausted = true;
+            return false;
+        }
+        offset += limit;
+        cursor = 0;
+        limit = count;
+        return true;
     }
 
     /**
-     * Ensures no trailing non-whitespace data remains.
-     *
-     * @throws IllegalArgumentException if trailing data exists
+     * Converts an ASCII hexadecimal digit or reports a syntax error.
      */
-    private void ensureEof() {
-        if (!eof()) throw err("Trailing data");
-    }
-
-    /**
-     * Parses four hex digits to a 16-bit code unit.
-     */
-    private static int hex4(char a, char b, char c, char d) {
-        return (hex(a) << 12) | (hex(b) << 8) | (hex(c) << 4) | hex(d);
-    }
-
-    /**
-     * Parses a single hex digit.
-     *
-     * @throws IllegalArgumentException if {@code ch} is not 0–9, a–f, or A–F
-     */
-    private static int hex(char ch) {
+    private int hex(char ch) {
         if (ch >= '0' && ch <= '9') return ch - '0';
         if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
         if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
-        throw new IllegalArgumentException("Bad hex digit: " + ch);
+        throw err("Bad hex digit: " + ch);
     }
 
     /**
-     * Builds an {@link IllegalArgumentException} with a small context window
-     * around the current parse position to aid debugging malformed JSON.
+     * Builds a syntax error with an absolute UTF-16 offset and local context.
      */
     private IllegalArgumentException err(String msg) {
-        int from = Math.max(0, i - 16);
-        int to = Math.min(s.length(), i + 16);
-        String ctx = s.substring(from, to).replace("\n", "\\n");
-        return new IllegalArgumentException(msg + " at pos " + i + " near: \"" + ctx + "\"");
+        int from = Math.max(0, cursor - 16);
+        int to = Math.min(limit, cursor + 16);
+        String ctx = new String(buffer, from, to - from).replace("\n", "\\n");
+        return new IllegalArgumentException(msg + " at pos " + (offset + cursor) + " near: \"" + ctx + "\"");
     }
 }

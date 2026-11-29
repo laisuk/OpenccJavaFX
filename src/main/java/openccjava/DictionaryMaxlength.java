@@ -1149,6 +1149,23 @@ public class DictionaryMaxlength {
     }
 
     /**
+     * Loads the bundled dictionary snapshot using optional build-generated
+     * entry counts to pre-size its dictionary maps.
+     * <p>
+     * If the capacity metadata is unavailable or unusable, parsing falls
+     * back to the default map growth policy. This method is intended only
+     * for the packaged default dictionary, not externally supplied JSON
+     * snapshots or local dictionary overrides.
+     *
+     * @param in the input stream containing the bundled JSON dictionary
+     * @return the hydrated dictionary with its associated length metadata
+     * @throws IOException if an I/O or JSON parsing error occurs
+     */
+    static DictionaryMaxlength fromBundledJsonNoDeps(InputStream in) throws IOException {
+        return hydrate(MiniDictJson.parseBundled(in));
+    }
+
+    /**
      * Loads a {@code DictionaryMaxlength} from a JSON text string (no external deps).
      *
      * @param jsonString complete JSON document text

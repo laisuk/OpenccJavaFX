@@ -7,6 +7,16 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 ---
 
+## \[1.3.1] - Unreleased
+
+### Changed
+
+- Update dictionary data.
+- Load JSON dictionaries in bounded buffers to reduce peak memory use.
+- Use build-generated entry counts to pre-size the bundled dictionary maps and reduce resizing during startup.
+
+---
+
 ## \[1.3.0] - 2026-11-20
 
 ### Added
@@ -43,7 +53,8 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 ### Changed
 
 - Synced OpenccJava with upstream v1.6.0.
-- Synced the embedded OpenccJava core with upstream commit `84774ccf9442d63ea29a8d2f333f7162845e5ac9` (1.5.1 refinements).
+- Synced the embedded OpenccJava core with upstream commit `84774ccf9442d63ea29a8d2f333f7162845e5ac9` (1.5.1
+  refinements).
   Cached single-code-point fallback lookups and indexed phrase dictionary access reduce hot-path allocations;
   runtime per-starter length bounds fix matching for dictionary keys of 64 or more UTF-16 units.
   Added upstream regression tests for dictionary precedence, Unicode edge cases, and long keys.
