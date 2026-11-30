@@ -70,7 +70,9 @@ public class OpenccJavaFxController {
             "Big5-HKSCS",
             "windows-31j",
             "UTF-16LE",
-            "UTF-16BE"
+            "UTF-16BE",
+            "UTF-32LE",
+            "UTF-32BE"
     );
 
     private Charset currentTextCharset = StandardCharsets.UTF_8;
@@ -1277,15 +1279,15 @@ public class OpenccJavaFxController {
             CjkEncodingDetector.EncodingKind encoding) {
 
         return switch (encoding) {
-            case ASCII, UTF8, UTF8_BOM -> StandardCharsets.UTF_8;
+//            case ASCII, UTF8, UTF8_BOM -> StandardCharsets.UTF_8;
             case UTF16_LE, UTF16_LE_BOM -> StandardCharsets.UTF_16LE;
             case UTF16_BE, UTF16_BE_BOM -> StandardCharsets.UTF_16BE;
+            case UTF32_LE_BOM -> Charset.forName("UTF-32LE");
+            case UTF32_BE_BOM -> Charset.forName("UTF-32BE");
             case BIG5 -> Charset.forName("Big5");
             case GB18030 -> Charset.forName("GB18030");
             case SHIFT_JIS -> Charset.forName("windows-31j");
-            default ->
-                // Preserve the previous behavior when detection is inconclusive.
-                    StandardCharsets.UTF_8;
+            default -> StandardCharsets.UTF_8;
         };
     }
 
@@ -1350,8 +1352,8 @@ public class OpenccJavaFxController {
                 }
 
                 // Protect RichTextFX from pathological logical lines.
-                if ((StandardCharsets.UTF_16LE.equals(effectiveCharset)
-                        || StandardCharsets.UTF_16BE.equals(effectiveCharset))
+                if ((effectiveCharset.name().startsWith("UTF-16")
+                        || effectiveCharset.name().startsWith("UTF-32"))
                         && hasOversizedLogicalLine(result)) {
                     throw new IOException(String.format(
                             "The file decoded with %s contains a line longer than %,d characters "

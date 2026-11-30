@@ -103,6 +103,39 @@ class CjkEncodingDetectorTest {
         assertEquals(UTF16_BE_BOM, CjkEncodingDetector.detect(("\uFEFF" + traditional).getBytes(StandardCharsets.UTF_16BE)).getEncoding());
     }
 
+    @Test
+    void gb18030ResumesAfterFourByteSignatures() {
+        byte[] pairs = "这是一个中文文件，文字内容包括常见的中国文字和标点符号。".getBytes(Charset.forName("GB2312"));
+        byte[] signatures = HexFormat.of().parseHex("9030813090308130");
+        assertEquals(UNKNOWN, CjkEncodingDetector.detect(signatures).getEncoding());
+        byte[] mixed = append(signatures, HexFormat.of().formatHex(pairs));
+        var result = CjkEncodingDetector.detect(mixed);
+        assertEquals(GB18030, result.getEncoding());
+        assertEquals(CjkEncodingDetector.detect(pairs).getConfidence(), result.getConfidence());
+        for (String suffix : new String[]{"ff", "81308030", "8431a530", "fe39fe39"}) {
+            assertEquals(UNKNOWN, CjkEncodingDetector.detect(append(mixed, suffix)).getEncoding(), suffix);
+        }
+    }
+
+    @Test
+    void gb18030SeparatesSampleClippingFromActualEnd() {
+        byte[] four = HexFormat.of().parseHex("90308130");
+        byte[] mixed = append("这是一个中文文件，文字内容包括常见的中国文字和标点符号。"
+                .getBytes(Charset.forName("GB2312")), "90308130");
+        int limit = 128 * 1024;
+        int offset = 3;
+        for (int prefix = 1; prefix < four.length; prefix++) {
+            byte[] bytes = new byte[offset + limit + four.length - prefix];
+            Arrays.fill(bytes, (byte) ' ');
+            System.arraycopy(mixed, 0, bytes, offset, mixed.length);
+            System.arraycopy(four, 0, bytes, offset + limit - prefix, four.length);
+            assertEquals(UNKNOWN, CjkEncodingDetector.detect(bytes, offset, limit).getEncoding());
+            assertEquals(GB18030, CjkEncodingDetector.detect(bytes, offset, bytes.length - offset).getEncoding());
+            bytes[offset + limit - 1] = (byte) 0xff;
+            assertEquals(UNKNOWN, CjkEncodingDetector.detect(bytes, offset, bytes.length - offset).getEncoding());
+        }
+    }
+
     private static byte[] append(byte[] prefix, String hex) {
         byte[] suffix = HexFormat.of().parseHex(hex);
         byte[] result = Arrays.copyOf(prefix, prefix.length + suffix.length);

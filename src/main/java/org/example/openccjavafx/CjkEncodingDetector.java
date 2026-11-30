@@ -95,6 +95,8 @@ public final class CjkEncodingDetector {
         UTF16_LE_BOM,
         UTF16_BE,
         UTF16_BE_BOM,
+        UTF32_LE_BOM,
+        UTF32_BE_BOM,
         BIG5,
         GB18030,
         SHIFT_JIS
@@ -209,6 +211,22 @@ public final class CjkEncodingDetector {
         // 1. BOM detection.
         if (startsWith(data, offset, count, 0xEF, 0xBB, 0xBF)) {
             return new Result(EncodingKind.UTF8_BOM, 3, 1.0F);
+        }
+        // UTF-32 BOMs must be checked before UTF-16 BOMs.
+        if (data.length >= 4) {
+            if ((data[0] & 0xFF) == 0xFF
+                    && (data[1] & 0xFF) == 0xFE
+                    && data[2] == 0
+                    && data[3] == 0) {
+                return new Result(EncodingKind.UTF32_LE_BOM, 4, 1.0F);
+            }
+
+            if (data[0] == 0
+                    && data[1] == 0
+                    && (data[2] & 0xFF) == 0xFE
+                    && (data[3] & 0xFF) == 0xFF) {
+                return new Result(EncodingKind.UTF32_BE_BOM, 4, 1.0F);
+            }
         }
         if (startsWith(data, offset, count, 0xFF, 0xFE)) {
             return new Result(EncodingKind.UTF16_LE_BOM, 2, 1.0F);
@@ -411,8 +429,8 @@ public final class CjkEncodingDetector {
      */
     private static Result detectCjkLegacy(byte[] data, int offset, int count) {
         int sampleCount = Math.min(count, MAX_HEURISTIC_SAMPLE_SIZE);
-        float big5 = probeBig5(data, offset, sampleCount);
-        float gb18030 = probeGb18030(data, offset, sampleCount);
+        float big5 = probeBig5(data, offset, sampleCount, sampleCount < count);
+        float gb18030 = probeGb18030(data, offset, sampleCount, sampleCount < count);
         float shiftJis = probeShiftJis(data, offset, sampleCount, sampleCount < count);
 
         EncodingKind winner = EncodingKind.BIG5;
@@ -436,25 +454,26 @@ public final class CjkEncodingDetector {
                 ? unknown() : new Result(winner, 0, best);
     }
 
-    private static float probeBig5(byte[] data, int offset, int count) {
+    private static float probeBig5(byte[] data, int offset, int count, boolean sampleClipped) {
         CodingStateMachine stateMachine = new CodingStateMachine(
                 BIG5_CLASS_TABLE, 5, BIG5_STATE_TABLE, BIG5_CHAR_LEN_TABLE);
 
         DistributionAnalysis distribution = new DistributionAnalysis(
                 BIG5_FREQUENT_BITS, 5376, 0.75F, BIG5_ORDER_GETTER);
 
-        return feedProber(data, offset, count, stateMachine, distribution)
+        return feedProber(data, offset, count, sampleClipped, stateMachine, distribution) >= 0
                 ? distribution.getConfidence() : 0.01F;
     }
 
-    private static float probeGb18030(byte[] data, int offset, int count) {
+    private static float probeGb18030(byte[] data, int offset, int count, boolean sampleClipped) {
         CodingStateMachine stateMachine = new CodingStateMachine(
                 GB18030_CLASS_TABLE, 7, GB18030_STATE_TABLE, GB18030_CHAR_LEN_TABLE);
 
         DistributionAnalysis distribution = new DistributionAnalysis(
                 GB2312_FREQUENT_BITS, 3760, 0.90F, GB2312_ORDER_GETTER);
 
-        return feedProber(data, offset, count, stateMachine, distribution)
+        // Four-byte signatures do not change the existing distribution score.
+        return feedProber(data, offset, count, sampleClipped, stateMachine, distribution) >= 0
                 ? distribution.getConfidence() : 0.01F;
     }
 
@@ -551,22 +570,35 @@ public final class CjkEncodingDetector {
         }
     }
 
-    private static boolean feedProber(
+    private static int feedProber(
             byte[] data,
             int offset,
             int count,
+            boolean sampleClipped,
             CodingStateMachine stateMachine,
             DistributionAnalysis distribution) {
         int end = offset + count;
+        int fourByteSignatures = 0;
 
         for (int i = offset; i < end; i++) {
             int state = stateMachine.nextState(data[i]);
 
             if (state == STATE_ERROR) {
-                return false;
+                return -1;
             }
+            // Only GB18030 reaches STATE_ITS_ME, after a four-byte sequence.
             if (state == STATE_ITS_ME) {
-                break;
+                int pointer = (unsigned(data[i - 3]) - 0x81) * 12_600
+                        + (unsigned(data[i - 2]) - 0x30) * 1_260
+                        + (unsigned(data[i - 1]) - 0x81) * 10
+                        + (unsigned(data[i]) - 0x30);
+                // The byte pattern also matches unassigned pointers.
+                if (pointer > 39_419 && (pointer < 189_000 || pointer > 1_237_575)) {
+                    return -1;
+                }
+                fourByteSignatures++;
+                stateMachine.reset();
+                continue;
             }
 
             if (state != STATE_START) {
@@ -581,7 +613,7 @@ public final class CjkEncodingDetector {
                 distribution.handleOneChar(data[i - 1], data[i]);
             }
         }
-        return true;
+        return sampleClipped || stateMachine.currentState == STATE_START ? fourByteSignatures : -1;
     }
 
     private interface OrderGetter {
@@ -702,6 +734,11 @@ public final class CjkEncodingDetector {
 
         private int getCurrentCharLen() {
             return currentCharLen;
+        }
+
+        private void reset() {
+            currentState = STATE_START;
+            currentCharLen = 0;
         }
 
         private int nextState(byte value) {
