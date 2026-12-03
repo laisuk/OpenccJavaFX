@@ -1,13 +1,16 @@
 package openccjavacli;
 
 import openccjava.*;
+import org.example.openccjavafx.CjkEncodingDetector;
 import picocli.CommandLine.*;
 import picocli.CommandLine.Model.CommandSpec;
 
 import java.io.*;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.logging.*;
 
@@ -70,8 +73,12 @@ public class ConvertCommand implements Callable<Integer> {
     )
     private List<String> customDictSpecs;
 
-    @Option(names = {"--in-enc"}, paramLabel = "<encoding>", defaultValue = "UTF-8", description = "Input encoding")
+    @Option(names = {"--in-enc"}, paramLabel = "<encoding>", defaultValue = "auto",
+            description = "Input encoding (default: auto for files, UTF-8 for piped stdin)")
     private String inEncoding;
+
+    @Option(names = {"-q", "--quiet"}, description = "Suppress detection and completion messages")
+    private boolean quiet;
 
     @Option(names = {"--out-enc"}, paramLabel = "<encoding>", defaultValue = "UTF-8", description = "Output encoding")
     private String outEncoding;
@@ -111,25 +118,7 @@ public class ConvertCommand implements Callable<Integer> {
         try {
 //            OpenCC opencc = new OpenCC(config);
             OpenCC opencc = CliUtils.createOpenCC(config, customDictSpecs);
-            String inputText;
-
-            if (input != null) {
-                byte[] bytes = Files.readAllBytes(input.toPath());
-                inputText = new String(bytes, Charset.forName(inEncoding));
-            } else {
-                Charset inputCharset = Charset.forName(normEnc(inEncoding));
-                if (System.console() != null) {
-                    inputCharset = Charset.forName(normEnc(consoleEncoding));
-                    if (System.getProperty("os.name").toLowerCase().contains("win")) {
-                        System.err.println("Notes: If your terminal shows garbage characters, try setting:");
-                        System.err.println("       --con-enc=GBK (Simplified Chinese Windows)");
-                        System.err.println("       --con-enc=BIG5 (Traditional Chinese Windows)");
-                    }
-                    System.err.println("Input (Charset: " + inputCharset.name() + ")");
-                    System.err.println(BLUE + "Input text to convert, <Ctrl+D> (Unix) <Ctrl-Z> (Windows) to submit:" + RESET);
-                }
-                inputText = new String(inputStreamReadAllBytes(), inputCharset);
-            }
+            String inputText = readInputText();
 
             TextConverter textConverter = CliUtils.createTextConverter(
                     opencc,
@@ -146,13 +135,15 @@ public class ConvertCommand implements Callable<Integer> {
                 Files.write(output.toPath(), outputText.getBytes(Charset.forName(outEncoding)));
             } else {
                 Charset outputCharset = Charset.forName(normEnc(consoleEncoding));
-                System.err.println("Output (Charset: " + outputCharset.name() + ")");
+                if (!quiet && System.console() != null) {
+                    System.err.println("Output (Charset: " + outputCharset.name() + ")");
+                }
                 System.out.write(outputText.getBytes(outputCharset));
             }
 
             String inFrom = (input != null) ? input.getPath() : "<stdin>";
             String outTo = (output != null) ? output.getPath() : "stdout";
-            if (System.console() != null) {
+            if (!quiet && System.console() != null) {
                 if (!outputText.endsWith("\n")) {
                     System.err.println();
                 }
@@ -177,23 +168,74 @@ public class ConvertCommand implements Callable<Integer> {
     }
 
     private static String normalizeConfig(String value) {
-        return value == null ? null : value.trim().toLowerCase(java.util.Locale.ROOT);
+        return value == null ? null : value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private String readInputText() throws IOException {
+        boolean auto = "auto".equalsIgnoreCase(inEncoding.trim());
+        Charset charset = auto ? StandardCharsets.UTF_8 : Charset.forName(normEnc(inEncoding));
+        byte[] bytes;
+        if (input != null) {
+            if (!Files.isRegularFile(input.toPath())) {
+                throw new IllegalArgumentException("Input is missing or is not a file: " + input);
+            }
+            bytes = Files.readAllBytes(input.toPath());
+        } else {
+            if (System.console() != null) {
+                if (auto) {
+                    charset = Charset.forName(normEnc(consoleEncoding));
+                }
+                if (!quiet) {
+                    System.err.println("Input (Charset: " + charset.name() + ")");
+                }
+                System.err.println(BLUE + "Input text to convert, <Ctrl+D> (Unix) <Ctrl-Z> (Windows) to submit:" + RESET);
+            }
+            bytes = inputStreamReadAllBytes();
+        }
+
+        boolean detectFile = auto && input != null && bytes.length > 0;
+        CjkEncodingDetector.Result detected = detectFile
+                ? CjkEncodingDetector.detect(bytes) : CjkEncodingDetector.detectBom(bytes);
+        if (detectFile) {
+            if (!detected.isDetected()) {
+                throw new IllegalArgumentException("Could not determine the encoding of '" + input
+                        + "'. Specify it with --in-enc <encoding>.");
+            }
+            if (!quiet) {
+                System.err.println("Detected input encoding: " + detected + ".");
+            }
+        }
+        if (detected.isDetected()) {
+            charset = Charset.forName(detected.getEncoding().charsetName());
+        }
+        int bomSize = detected.getBomSize();
+        return new String(bytes, bomSize, bytes.length - bomSize, charset);
     }
 
     private static String normEnc(String name) {
-        if (name == null) return null;
-        String n = name.trim();
-        switch (n.toUpperCase(java.util.Locale.ROOT)) {
+        String trimmed = name.trim();
+        String label = trimmed.toUpperCase(Locale.ROOT);
+        switch (label) {
             case "UTF8":
                 return "UTF-8";
+            case "UTF16":
+                return "UTF-16";
+            case "UTF16LE":
+                return "UTF-16LE";
+            case "UTF16BE":
+                return "UTF-16BE";
+            case "UTF32":
+                return "UTF-32";
+            case "UTF32LE":
+                return "UTF-32LE";
+            case "UTF32BE":
+                return "UTF-32BE";
             case "CP936":
-            case "GB2312":
                 return "GBK";
             case "CP950":
                 return "Big5";
-            default:
-                return n;
         }
+        return trimmed;
     }
 
     private static byte[] inputStreamReadAllBytes() throws IOException {

@@ -52,9 +52,9 @@ import java.util.Objects;
  *
  * <p>Detection is performed in this order:</p>
  * <ol>
- *     <li>UTF-8 / UTF-16 byte-order marks;</li>
- *     <li>ASCII or strict UTF-8 validation over the complete requested range;</li>
+ *     <li>UTF-8 / UTF-16 / UTF-32 byte-order marks;</li>
  *     <li>BOM-less UTF-16 LE/BE structural heuristics;</li>
+ *     <li>ASCII or strict UTF-8 validation over the complete requested range;</li>
  *     <li>Big5, GB18030-family, and Shift-JIS statistical detection;</li>
  *     <li>{@link EncodingKind#UNKNOWN} when no result is sufficiently reliable.</li>
  * </ol>
@@ -87,19 +87,33 @@ public final class CjkEncodingDetector {
      * forms so callers may preserve that information if needed.</p>
      */
     public enum EncodingKind {
-        UNKNOWN,
-        ASCII,
-        UTF8,
-        UTF8_BOM,
-        UTF16_LE,
-        UTF16_LE_BOM,
-        UTF16_BE,
-        UTF16_BE_BOM,
-        UTF32_LE_BOM,
-        UTF32_BE_BOM,
-        BIG5,
-        GB18030,
-        SHIFT_JIS
+        UNKNOWN("Unknown", null, false),
+        ASCII("ASCII", "UTF-8", true),
+        UTF8("UTF-8", "UTF-8", true),
+        UTF8_BOM("UTF-8 BOM", "UTF-8", true),
+        UTF16_LE("UTF-16 LE", "UTF-16LE", true),
+        UTF16_LE_BOM("UTF-16 LE BOM", "UTF-16LE", true),
+        UTF16_BE("UTF-16 BE", "UTF-16BE", true),
+        UTF16_BE_BOM("UTF-16 BE BOM", "UTF-16BE", true),
+        UTF32_LE_BOM("UTF-32 LE BOM", "UTF-32LE", true),
+        UTF32_BE_BOM("UTF-32 BE BOM", "UTF-32BE", true),
+        BIG5("Big5", "Big5", false),
+        GB18030("GB18030", "GB18030", false),
+        SHIFT_JIS("Shift-JIS", "windows-31j", false);
+
+        private final String displayName;
+        private final String charsetName;
+        private final boolean unicode;
+
+        EncodingKind(String displayName, String charsetName, boolean unicode) {
+            this.displayName = displayName;
+            this.charsetName = charsetName;
+            this.unicode = unicode;
+        }
+
+        public String charsetName() {
+            return charsetName;
+        }
     }
 
     /**
@@ -156,13 +170,10 @@ public final class CjkEncodingDetector {
         }
 
         /**
-         * Returns {@code true} for ASCII, UTF-8, and UTF-16 results.
+         * Returns {@code true} for ASCII, UTF-8, UTF-16, and UTF-32 results.
          */
         public boolean isUnicode() {
-            return switch (encoding) {
-                case ASCII, UTF8, UTF8_BOM, UTF16_LE, UTF16_LE_BOM, UTF16_BE, UTF16_BE_BOM -> true;
-                default -> false;
-            };
+            return encoding.unicode;
         }
 
         /**
@@ -208,40 +219,12 @@ public final class CjkEncodingDetector {
             return unknown();
         }
 
-        // 1. BOM detection.
-        if (startsWith(data, offset, count, 0xEF, 0xBB, 0xBF)) {
-            return new Result(EncodingKind.UTF8_BOM, 3, 1.0F);
-        }
-        // UTF-32 BOMs must be checked before UTF-16 BOMs.
-        if (data.length >= 4) {
-            if ((data[0] & 0xFF) == 0xFF
-                    && (data[1] & 0xFF) == 0xFE
-                    && data[2] == 0
-                    && data[3] == 0) {
-                return new Result(EncodingKind.UTF32_LE_BOM, 4, 1.0F);
-            }
-
-            if (data[0] == 0
-                    && data[1] == 0
-                    && (data[2] & 0xFF) == 0xFE
-                    && (data[3] & 0xFF) == 0xFF) {
-                return new Result(EncodingKind.UTF32_BE_BOM, 4, 1.0F);
-            }
-        }
-        if (startsWith(data, offset, count, 0xFF, 0xFE)) {
-            return new Result(EncodingKind.UTF16_LE_BOM, 2, 1.0F);
-        }
-        if (startsWith(data, offset, count, 0xFE, 0xFF)) {
-            return new Result(EncodingKind.UTF16_BE_BOM, 2, 1.0F);
+        Result bom = detectBom(data, offset, count);
+        if (bom.hasBom()) {
+            return bom;
         }
 
-        // 2-3. Classify ASCII / strict UTF-8 in one full-range pass.
-        EncodingKind utf8Kind = classifyUtf8(data, offset, count);
-        if (utf8Kind != EncodingKind.UNKNOWN) {
-            return new Result(utf8Kind, 0, 1.0F);
-        }
-
-        // 4. UTF-16 without BOM.
+        // Check UTF-16 first because NUL bytes are valid UTF-8.
         if (looksLikeUtf16Le(data, offset, count)) {
             return new Result(EncodingKind.UTF16_LE, 0, 0.90F);
         }
@@ -249,7 +232,12 @@ public final class CjkEncodingDetector {
             return new Result(EncodingKind.UTF16_BE, 0, 0.90F);
         }
 
-        // 5. Chinese legacy fallback.
+        EncodingKind utf8Kind = classifyUtf8(data, offset, count);
+        if (utf8Kind != EncodingKind.UNKNOWN) {
+            return new Result(utf8Kind, 0, 1.0F);
+        }
+
+        // CJK legacy fallback.
         return detectCjkLegacy(data, offset, count);
     }
 
@@ -260,20 +248,34 @@ public final class CjkEncodingDetector {
      * @return display name
      */
     public static String getEncodingName(EncodingKind encoding) {
-        Objects.requireNonNull(encoding, "encoding");
-        return switch (encoding) {
-            case ASCII -> "ASCII";
-            case UTF8 -> "UTF-8";
-            case UTF8_BOM -> "UTF-8 BOM";
-            case UTF16_LE -> "UTF-16 LE";
-            case UTF16_LE_BOM -> "UTF-16 LE BOM";
-            case UTF16_BE -> "UTF-16 BE";
-            case UTF16_BE_BOM -> "UTF-16 BE BOM";
-            case BIG5 -> "Big5";
-            case GB18030 -> "GB18030";
-            case SHIFT_JIS -> "Shift-JIS";
-            default -> "Unknown";
-        };
+        return Objects.requireNonNull(encoding, "encoding").displayName;
+    }
+
+    public static Result detectBom(byte[] data) {
+        return detectBom(data, 0, data.length);
+    }
+
+    private static Result detectBom(byte[] data, int offset, int count) {
+        if (count >= 4) {
+            if (startsWith(data, offset, count, 0xFF, 0xFE, 0x00)
+                    && data[offset + 3] == 0) {
+                return new Result(EncodingKind.UTF32_LE_BOM, 4, 1.0F);
+            }
+            if (startsWith(data, offset, count, 0x00, 0x00, 0xFE)
+                    && unsigned(data[offset + 3]) == 0xFF) {
+                return new Result(EncodingKind.UTF32_BE_BOM, 4, 1.0F);
+            }
+        }
+        if (startsWith(data, offset, count, 0xEF, 0xBB, 0xBF)) {
+            return new Result(EncodingKind.UTF8_BOM, 3, 1.0F);
+        }
+        if (startsWith(data, offset, count, 0xFF, 0xFE)) {
+            return new Result(EncodingKind.UTF16_LE_BOM, 2, 1.0F);
+        }
+        if (startsWith(data, offset, count, 0xFE, 0xFF)) {
+            return new Result(EncodingKind.UTF16_BE_BOM, 2, 1.0F);
+        }
+        return unknown();
     }
 
     private static Result unknown() {
@@ -435,7 +437,7 @@ public final class CjkEncodingDetector {
 
         EncodingKind winner = EncodingKind.BIG5;
         float best = big5;
-        float second = 0.0F;
+        float second;
         if (gb18030 > best) {
             second = best;
             best = gb18030;

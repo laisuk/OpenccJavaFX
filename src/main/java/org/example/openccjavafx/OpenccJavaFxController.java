@@ -1278,17 +1278,8 @@ public class OpenccJavaFxController {
     private static Charset toCharset(
             CjkEncodingDetector.EncodingKind encoding) {
 
-        return switch (encoding) {
-//            case ASCII, UTF8, UTF8_BOM -> StandardCharsets.UTF_8;
-            case UTF16_LE, UTF16_LE_BOM -> StandardCharsets.UTF_16LE;
-            case UTF16_BE, UTF16_BE_BOM -> StandardCharsets.UTF_16BE;
-            case UTF32_LE_BOM -> Charset.forName("UTF-32LE");
-            case UTF32_BE_BOM -> Charset.forName("UTF-32BE");
-            case BIG5 -> Charset.forName("Big5");
-            case GB18030 -> Charset.forName("GB18030");
-            case SHIFT_JIS -> Charset.forName("windows-31j");
-            default -> StandardCharsets.UTF_8;
-        };
+        String charsetName = encoding.charsetName();
+        return charsetName == null ? StandardCharsets.UTF_8 : Charset.forName(charsetName);
     }
 
     private static final int MAX_LOGICAL_LINE_LENGTH = 10_000;
