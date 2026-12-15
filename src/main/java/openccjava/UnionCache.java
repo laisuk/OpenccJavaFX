@@ -31,10 +31,12 @@ final class UnionCache {
         switch (key) {
             case S2T:
                 return getOrInit(slots.s2t,
-                        () -> StarterUnion.build(Arrays.asList(d.st_phrases, d.st_characters)));
+                        () -> StarterUnion.build(Arrays.asList(d.st_phrases, d.st_characters),
+                                slots.stPhraseGate(d.st_phrases)));
             case S2T_PUNCT:
                 return getOrInit(slots.s2t_punct,
-                        () -> StarterUnion.build(Arrays.asList(d.st_phrases, d.st_characters, d.st_punctuations)));
+                        () -> StarterUnion.build(Arrays.asList(d.st_phrases, d.st_characters, d.st_punctuations),
+                                slots.stPhraseGate(d.st_phrases)));
             case StPunctOnly:
                 return getOrInit(slots.st_punct_only,
                         () -> StarterUnion.build(Collections.singletonList(d.st_punctuations)));
@@ -104,6 +106,17 @@ final class UnionCache {
     }
 
     static final class Unions {
+        private boolean stPhraseGateInitialized;
+        private SecondScalarGate stPhraseGate;
+
+        synchronized SecondScalarGate stPhraseGate(DictionaryMaxlength.DictEntry entry) {
+            if (!stPhraseGateInitialized) {
+                stPhraseGate = SecondScalarGate.build(entry);
+                stPhraseGateInitialized = true;
+            }
+            return stPhraseGate;
+        }
+
         final AtomicReference<StarterUnion> seal_characters = new AtomicReference<>();
         final AtomicReference<StarterUnion> seal_characters_rev = new AtomicReference<>();
         final AtomicReference<StarterUnion> seal_variants = new AtomicReference<>();

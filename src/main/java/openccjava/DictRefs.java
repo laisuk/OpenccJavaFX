@@ -123,13 +123,15 @@ public class DictRefs {
         final int phraseMinLen;
         final int roundMaxLen;
         final StarterUnion union;
+        final SecondScalarGate stPhraseGate;
 
         DictPartition(List<DictEntry> phraseDicts,
                       List<DictEntry> singleDicts,
                       int phraseMaxLen,
                       int phraseMinLen,
                       int roundMaxLen,
-                      StarterUnion union) {
+                      StarterUnion union,
+                      SecondScalarGate stPhraseGate) {
             this.phraseDicts = phraseDicts;
             this.singleDicts = singleDicts;
             this.singleIndex = singleDicts.isEmpty() ? null : SingleCodePointIndex.build(singleDicts);
@@ -137,6 +139,7 @@ public class DictRefs {
             this.phraseMinLen = phraseMinLen;
             this.roundMaxLen = roundMaxLen;
             this.union = union;
+            this.stPhraseGate = stPhraseGate;
         }
     }
 
@@ -176,13 +179,20 @@ public class DictRefs {
             phraseMin = 0;
         }
 
+        SecondScalarGate gate = union == null ? null : union.stPhraseGate;
+        if (gate != null && (phrase.isEmpty() || phrase.get(0) != dicts.get(0)
+                || !gate.describes(phrase.get(0)))) {
+            gate = null;
+        }
+
         return new DictPartition(
                 Collections.unmodifiableList(phrase),
                 Collections.unmodifiableList(single),
                 phraseMax,
                 phraseMin,
                 roundMax,
-                union
+                union,
+                gate
         );
     }
 

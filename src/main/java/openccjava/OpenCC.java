@@ -1308,6 +1308,7 @@ public class OpenCC {
 
         final StringBuilder out = new StringBuilder(n + (n >> 4));
         final StarterUnion union = part.union;
+        final SecondScalarGate gate = part.stPhraseGate;
         final int phraseDictCount = part.phraseDicts.size();
         final boolean hasPhrases = phraseDictCount != 0;
         final boolean hasSingles = part.singleIndex != null;
@@ -1336,6 +1337,8 @@ public class OpenCC {
                     if (tryMax >= tryMin) {
                         final long lMask = (union != null) ? union.lenMask(cp) : ~0L;
                         if (lMask != 0L || tryMax >= 64) {
+                            // Zero means unknown, positive means allowed, negative means rejected.
+                            int prefixVerdict = 0;
                             outer:
                             for (int len = tryMax; len >= tryMin; len--) {
                                 if (len < 64 && ((lMask >>> len) & 1L) == 0L) continue;
@@ -1343,12 +1346,19 @@ public class OpenCC {
                                 final int j = i + len;
                                 if (j > n) continue;
 
-                                final String sub = input.substring(i, j);
+                                String sub = null;
                                 // Partitions contain immutable ArrayLists; indexed access
                                 // preserves precedence without allocating an iterator.
                                 for (int dictIndex = 0; dictIndex < phraseDictCount; dictIndex++) {
                                     final DictEntry e = part.phraseDicts.get(dictIndex);
                                     if (len < e.minLength || len > e.maxLength) continue;
+                                    if (dictIndex == 0 && gate != null && len > starterLen) {
+                                        if (prefixVerdict == 0) {
+                                            prefixVerdict = gate.allows(input, cp, i + starterLen) ? 1 : -1;
+                                        }
+                                        if (prefixVerdict < 0) continue;
+                                    }
+                                    if (sub == null) sub = input.substring(i, j);
                                     final String repl = e.dict.get(sub);
                                     if (repl != null) {
                                         hit = repl;

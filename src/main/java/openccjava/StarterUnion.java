@@ -66,9 +66,12 @@ public final class StarterUnion {
      */
     private final long[] bmpLenMask;              // BMP cp -> bitmask of supported lengths
     private final Map<Integer, Long> astralLenMask; // astral cp -> bitmask
-    /** Runtime maximum key lengths in UTF-16 units, independent of the exact mask. */
+    /**
+     * Runtime maximum key lengths in UTF-16 units, independent of the exact mask.
+     */
     private final int[] bmpMaxLen;
     private final Map<Integer, Integer> astralMaxLen;
+    final SecondScalarGate stPhraseGate;
 
     /**
      * Creates a new {@code StarterUnion} with the given presence and length masks.
@@ -98,12 +101,13 @@ public final class StarterUnion {
     public StarterUnion(BitSet bmpMask, BitSet astralMask,
                         long[] bmpLenMask,
                         Map<Integer, Long> astralLenMask) {
-        this(bmpMask, astralMask, bmpLenMask, astralLenMask, null, null);
+        this(bmpMask, astralMask, bmpLenMask, astralLenMask, null, null, null);
     }
 
     private StarterUnion(BitSet bmpMask, BitSet astralMask, long[] bmpLenMask,
                          Map<Integer, Long> astralLenMask, int[] bmpMaxLen,
-                         Map<Integer, Integer> astralMaxLen) {
+                         Map<Integer, Integer> astralMaxLen, SecondScalarGate stPhraseGate) {
+        this.stPhraseGate = stPhraseGate;
         this.bmpMask = (BitSet) Objects.requireNonNull(bmpMask, "bmpMask").clone();
         this.astralMask = (BitSet) Objects.requireNonNull(astralMask, "astralMask").clone();
         this.bmpLenMask = Arrays.copyOf(
@@ -149,6 +153,10 @@ public final class StarterUnion {
      * @return an immutable {@code StarterUnion} containing all starters and their length masks
      */
     public static StarterUnion build(List<DictionaryMaxlength.DictEntry> dicts) {
+        return build(dicts, null);
+    }
+
+    static StarterUnion build(List<DictionaryMaxlength.DictEntry> dicts, SecondScalarGate stPhraseGate) {
         final BitSet bmp = new BitSet(BMP_LIMIT);
         final BitSet astral = new BitSet((UNICODE_MAX - BMP_LIMIT) + 1);
         final long[] bmpLen = new long[BMP_LIMIT];
@@ -182,7 +190,7 @@ public final class StarterUnion {
             }
         }
 
-        return new StarterUnion(bmp, astral, bmpLen, astralLen, bmpMax, astralMax);
+        return new StarterUnion(bmp, astral, bmpLen, astralLen, bmpMax, astralMax, stPhraseGate);
     }
 
     /**
