@@ -7,7 +7,7 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 ---
 
-## \[1.3.1] - Unreleased
+## [1.3.1] - Unreleased
 
 ### Changed
 
@@ -17,7 +17,7 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 ---
 
-## \[1.3.0] - 2026-11-20
+## [1.3.0] - 2026-11-20
 
 ### Added
 
@@ -85,7 +85,7 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 ---
 
-## \[1.2.2] - 2026-04-26
+## [1.2.2] - 2026-04-26
 
 ### Changed
 
@@ -105,7 +105,7 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 ---
 
-## \[1.2.1] - 2026-04-07
+## [1.2.1] - 2026-04-07
 
 ### Changed
 
@@ -119,7 +119,7 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 ---
 
-## \[1.1.1] - 2025-11-25
+## [1.1.1] - 2025-11-25
 
 ### Changed
 
@@ -130,7 +130,7 @@ the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 ---
 
-## \[1.1.0] - 2025-10.02
+## [1.1.0] - 2025-10.02
 
 ### Added
 
@@ -181,7 +181,7 @@ int result = cc.zhoCheckInstance("汉字");
 
 ---
 
-## \[1.0.0] – 2025-07-30
+## [1.0.0] – 2025-07-30
 
 ### Added
 

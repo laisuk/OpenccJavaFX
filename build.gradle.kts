@@ -60,7 +60,7 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter-api:$junitVersion")
     testImplementation("org.junit.jupiter:junit-jupiter-params:$junitVersion")
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:$junitVersion")
-    implementation("org.fxmisc.richtext:richtextfx:0.11.7")
+    implementation("org.fxmisc.richtext:richtextfx:0.11.8")
 
     // JSON serialization/deserialization
 //    implementation(platform("com.fasterxml.jackson:jackson-bom:2.21.2"))
